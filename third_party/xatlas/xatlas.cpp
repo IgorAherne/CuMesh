@@ -3205,11 +3205,13 @@ public:
 		group.queue.push_back(task);
 		group.queueLock.unlock();
 		group.ref++;
-		// Wake up a worker to run this task.
-		for (uint32_t i = 0; i < m_workers.size(); i++) {
-			m_workers[i].wakeup = true;
-			m_workers[i].cv.notify_one();
-		}
+		// Wake up a worker to run this task: one per task, in turn. A woken worker runs tasks from every group
+		// until none is left, and the thread that waits on a group runs its queued tasks itself, so no task is
+		// left behind; waking every worker for every task cost the thread queuing thousands of tasks (one per
+		// chart when packing) most of its time.
+		Worker &worker = m_workers[m_nextWorker.fetch_add(1) % m_workers.size()];
+		worker.wakeup = true;
+		worker.cv.notify_one();
 	}
 
 	void wait(TaskGroupHandle *handle)
@@ -3231,9 +3233,12 @@ public:
 			task->func(group.userData, task->userData);
 			group.ref--;
 		}
-		// Even though the task queue is empty, workers can still be running tasks.
-		while (group.ref > 0)
-			std::this_thread::yield();
+		// Even though the task queue is empty, workers can still be running tasks. Sleep until the last one
+		// finishes instead of spinning: a spinning thread takes a core (or its SMT sibling) from the workers.
+		if (group.ref > 0) {
+			std::unique_lock<std::mutex> lock(group.doneMutex);
+			group.doneCv.wait(lock, [&group] { return group.ref.load() == 0; });
+		}
 		group.free = true;
 		handle->value = UINT32_MAX;
 	}
@@ -3249,6 +3254,8 @@ private:
 		Spinlock queueLock;
 		std::atomic<uint32_t> ref; // Increment when a task is enqueued, decrement when a task finishes.
 		void *userData;
+		std::mutex doneMutex; // wait() sleeps on doneCv until ref is 0.
+		std::condition_variable doneCv;
 	};
 
 	struct Worker
@@ -3263,6 +3270,7 @@ private:
 	Array<Worker> m_workers;
 	std::atomic<bool> m_shutdown;
 	uint32_t m_maxGroups;
+	std::atomic<uint32_t> m_nextWorker{0}; // run() wakes m_workers[m_nextWorker++ % count].
 	static thread_local uint32_t m_threadIndex;
 
 	static void workerThread(TaskScheduler *scheduler, Worker *worker, uint32_t threadIndex)
@@ -3293,7 +3301,10 @@ private:
 				if (!task)
 					break;
 				task->func(group->userData, task->userData);
-				group->ref--;
+				if (--group->ref == 0) {
+					std::lock_guard<std::mutex> doneLock(group->doneMutex);
+					group->doneCv.notify_all();
+				}
 			}
 		}
 	}
@@ -3563,12 +3574,13 @@ public:
 			m_edges.reserve(reserveEdgeCount);
 		m_positions = positions;
 		m_indices = indices;
-		m_cellDataOffsets.clear();
+		m_gridCreated = false;
+		m_edgeBoxesCreated = false;
 	}
 
 	void append(uint32_t edge)
 	{
-		XA_DEBUG_ASSERT(m_cellDataOffsets.isEmpty());
+		XA_DEBUG_ASSERT(!m_gridCreated);
 		m_edges.push_back(edge);
 	}
 
@@ -3576,7 +3588,7 @@ public:
 	{
 		const uint32_t edgeCount = m_edges.size();
 		bool bruteForce = edgeCount <= 20;
-		if (!bruteForce && m_cellDataOffsets.isEmpty())
+		if (!bruteForce && !m_gridCreated)
 			bruteForce = !createGrid();
 		if (bruteForce) {
 			for (uint32_t j = 0; j < edgeCount; j++) {
@@ -3603,7 +3615,12 @@ public:
 	bool intersect(float epsilon, ConstArrayView<uint32_t> edges = ConstArrayView<uint32_t>(), ConstArrayView<uint32_t> ignoreEdges = ConstArrayView<uint32_t>())
 	{
 		bool bruteForce = m_edges.size() <= 20;
-		if (!bruteForce && m_cellDataOffsets.isEmpty())
+		// A few edges checked against the grid's edges (piecewise parameterization, which resets the grid after
+		// every face it adds) do not need the cell lists: see gatherPotentialEdgesWithoutLists.
+		const bool withoutLists = edges.length > 0 && !m_gridCreated;
+		if (!bruteForce && withoutLists)
+			bruteForce = !createEdgeBoxes();
+		else if (!bruteForce && !m_gridCreated)
 			bruteForce = !createGrid();
 		const uint32_t *edges1, *edges2 = nullptr;
 		uint32_t edges1Count, edges2Count = 0;
@@ -3633,7 +3650,14 @@ public:
 						break;
 				}
 			} else {
-				computePotentialEdges(edgePosition0(edge1), edgePosition1(edge1));
+				if (edges.length == 0) {
+					// edge1 is the grid's edge i: createGrid kept the cells its traversal visited.
+					const uint32_t first = m_edgeCellOffsets[i];
+					gatherPotentialEdges(&m_edgeCells[first], m_edgeCellOffsets[i + 1] - first);
+				} else if (withoutLists)
+					gatherPotentialEdgesWithoutLists(edgePosition0(edge1), edgePosition1(edge1));
+				else
+					computePotentialEdges(edgePosition0(edge1), edgePosition1(edge1));
 				edges2 = m_potentialEdges.data();
 				edges2Count = m_potentialEdges.size();
 			}
@@ -3694,7 +3718,8 @@ public:
 #endif
 
 private:
-	bool createGrid()
+	// The grid's origin, cell size and size in cells. False if the edges do not span a grid.
+	bool createGridGeometry()
 	{
 		// Compute edge extents. Min will be the grid origin.
 		const uint32_t edgeCount = m_edges.size();
@@ -3715,44 +3740,135 @@ private:
 		m_gridHeight = uint32_t(ceilf(extentsSize.y / m_cellSize));
 		if (m_gridWidth <= 1 || m_gridHeight <= 1)
 			return false;
-		// Insert edges into cells.
-		m_cellDataOffsets.resize(m_gridWidth * m_gridHeight);
-		for (uint32_t i = 0; i < m_cellDataOffsets.size(); i++)
-			m_cellDataOffsets[i] = UINT32_MAX;
+		return true;
+	}
+
+	// traverse(p1, p2) only visits cells inside the rectangle spanned by the cells of p1 and p2 (it steps from
+	// the first towards the last and stops past it), so two edges whose rectangles are apart share no cell.
+	void cellRectangle(Vector2 p1, Vector2 p2, uint32_t *rect) const
+	{
+		const uint32_t x1 = cellX(p1.x), y1 = cellY(p1.y), x2 = cellX(p2.x), y2 = cellY(p2.y);
+		rect[0] = min(x1, x2);
+		rect[1] = min(y1, y2);
+		rect[2] = max(x1, x2);
+		rect[3] = max(y1, y2);
+	}
+
+	// The grid geometry and each edge's cell rectangle, without the cell lists.
+	bool createEdgeBoxes()
+	{
+		if (m_edgeBoxesCreated)
+			return true;
+		if (!createGridGeometry())
+			return false;
+		const uint32_t edgeCount = m_edges.size();
+		m_edgeBoxes.resize(edgeCount * 4);
+		for (uint32_t i = 0; i < edgeCount; i++) {
+			const uint32_t edge = m_edges[i];
+			cellRectangle(edgePosition0(edge), edgePosition1(edge), &m_edgeBoxes[i * 4]);
+		}
+		m_edgeBoxesCreated = true;
+		return true;
+	}
+
+	// The same edges computePotentialEdges(p1, p2) would find in the cell lists (each once, sorted): the edges
+	// whose traversal shares a cell with the traversal of p1 p2. Only the edges whose cell rectangle meets the
+	// query's are traversed. Building the cell lists costs a traversal of every edge, and piecewise
+	// parameterization rebuilds them after every face it adds to a chart, for a check of a few edges.
+	void gatherPotentialEdgesWithoutLists(Vector2 p1, Vector2 p2)
+	{
+		m_potentialEdges.clear();
+		traverse(p1, p2);
+		m_queryCells.clear();
+		m_queryCells.push_back(m_traversedCellOffsets);
+		uint32_t queryRect[4];
+		cellRectangle(p1, p2, queryRect);
+		const uint32_t edgeCount = m_edges.size();
+		for (uint32_t i = 0; i < edgeCount; i++) {
+			const uint32_t *rect = &m_edgeBoxes[i * 4];
+			if (rect[2] < queryRect[0] || rect[0] > queryRect[2] || rect[3] < queryRect[1] || rect[1] > queryRect[3])
+				continue;
+			const uint32_t edge = m_edges[i];
+			traverse(edgePosition0(edge), edgePosition1(edge));
+			bool shared = false;
+			for (uint32_t j = 0; j < m_traversedCellOffsets.size() && !shared; j++) {
+				for (uint32_t k = 0; k < m_queryCells.size(); k++) {
+					if (m_traversedCellOffsets[j] == m_queryCells[k]) {
+						shared = true;
+						break;
+					}
+				}
+			}
+			if (shared)
+				m_potentialEdges.push_back(edge);
+		}
+		if (m_potentialEdges.isEmpty())
+			return;
+		insertionSort(m_potentialEdges.data(), m_potentialEdges.size());
+	}
+
+	bool createGrid()
+	{
+		if (!createGridGeometry())
+			return false;
+		const uint32_t edgeCount = m_edges.size();
+		// Insert edges into cells. Every cell outside m_usedCells is kept empty between grids, so only the cells
+		// the previous grid used are cleared here instead of all of them (up to 512 x 512 per grid, and a grid is
+		// built for every face a chart tries to take). Each used cell keeps the offset of its list's last node, so
+		// appending an edge does not walk the list. The lists and their order are the same as before.
+		const uint32_t cellCount = m_gridWidth * m_gridHeight;
+		for (uint32_t i = 0; i < m_usedCells.size(); i++)
+			m_cellDataOffsets[m_usedCells[i]] = UINT32_MAX;
+		m_usedCells.clear();
+		if (m_cellDataOffsets.size() < cellCount) {
+			const uint32_t oldCellCount = m_cellDataOffsets.size();
+			m_cellDataOffsets.resize(cellCount);
+			for (uint32_t i = oldCellCount; i < cellCount; i++)
+				m_cellDataOffsets[i] = UINT32_MAX;
+			m_cellDataTails.resize(cellCount);
+		}
 		m_cellData.clear();
 		m_cellData.reserve(edgeCount * 2);
+		// The cells each edge's traversal visits are kept for intersect() checking the grid against itself, which
+		// would otherwise traverse every edge a second time.
+		m_edgeCells.clear();
+		m_edgeCellOffsets.resize(edgeCount + 1);
 		for (uint32_t i = 0; i < edgeCount; i++) {
 			const uint32_t edge = m_edges[i];
 			traverse(edgePosition0(edge), edgePosition1(edge));
 			XA_DEBUG_ASSERT(!m_traversedCellOffsets.isEmpty());
+			m_edgeCellOffsets[i] = m_edgeCells.size();
+			m_edgeCells.push_back(m_traversedCellOffsets);
 			for (uint32_t j = 0; j < m_traversedCellOffsets.size(); j++) {
 				const uint32_t cell = m_traversedCellOffsets[j];
-				uint32_t offset = m_cellDataOffsets[cell];
-				if (offset == UINT32_MAX)
-					m_cellDataOffsets[cell] = m_cellData.size();
-				else {
-					for (;;) {
-						uint32_t &nextOffset = m_cellData[offset + 1];
-						if (nextOffset == UINT32_MAX) {
-							nextOffset = m_cellData.size();
-							break;
-						}
-						offset = nextOffset;
-					}
-				}
+				const uint32_t offset = m_cellData.size();
+				if (m_cellDataOffsets[cell] == UINT32_MAX) {
+					m_cellDataOffsets[cell] = offset;
+					m_usedCells.push_back(cell);
+				} else
+					m_cellData[m_cellDataTails[cell] + 1] = offset;
+				m_cellDataTails[cell] = offset;
 				m_cellData.push_back(edge);
 				m_cellData.push_back(UINT32_MAX);
 			}
 		}
+		m_edgeCellOffsets[edgeCount] = m_edgeCells.size();
+		m_gridCreated = true;
 		return true;
 	}
 
 	void computePotentialEdges(Vector2 p1, Vector2 p2)
 	{
-		m_potentialEdges.clear();
 		traverse(p1, p2);
-		for (uint32_t j = 0; j < m_traversedCellOffsets.size(); j++) {
-			const uint32_t cell = m_traversedCellOffsets[j];
+		gatherPotentialEdges(m_traversedCellOffsets.data(), m_traversedCellOffsets.size());
+	}
+
+	// The edges in the given cells, sorted.
+	void gatherPotentialEdges(const uint32_t *cells, uint32_t cellCount)
+	{
+		m_potentialEdges.clear();
+		for (uint32_t j = 0; j < cellCount; j++) {
+			const uint32_t cell = cells[j];
 			uint32_t offset = m_cellDataOffsets[cell];
 			while (offset != UINT32_MAX) {
 				const uint32_t edge2 = m_cellData[offset];
@@ -3853,7 +3969,15 @@ private:
 	float m_cellSize;
 	Vector2 m_gridOrigin;
 	uint32_t m_gridWidth, m_gridHeight; // in cells
-	Array<uint32_t> m_cellDataOffsets;
+	bool m_gridCreated = false; // Cell lists are valid for the current edges.
+	Array<uint32_t> m_cellDataOffsets; // Per cell: offset of its list's first node, UINT32_MAX if empty.
+	Array<uint32_t> m_cellDataTails; // Per used cell: offset of its list's last node.
+	Array<uint32_t> m_usedCells; // Cells with a list in the current grid.
+	Array<uint32_t> m_edgeCells; // The cells each edge of the grid traverses, edge after edge.
+	Array<uint32_t> m_edgeCellOffsets; // Per edge of the grid: where its cells start in m_edgeCells.
+	bool m_edgeBoxesCreated = false; // Grid geometry and m_edgeBoxes are valid for the current edges.
+	Array<uint32_t> m_edgeBoxes; // Per edge: the rectangle of cells its traversal stays in (x0, y0, x1, y1).
+	Array<uint32_t> m_queryCells;
 	Array<uint32_t> m_cellData;
 	Array<uint32_t> m_potentialEdges;
 	Array<uint32_t> m_traversedCellOffsets;
